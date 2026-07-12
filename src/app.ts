@@ -16,13 +16,41 @@
  * connections itself (the hadrontool-pdf/mcp deployment shape, not
  * ms-exchange's).
  */
-import express, { type Express } from 'express';
+import express, { type ErrorRequestHandler, type Express } from 'express';
 import { config } from './config.js';
+import { ValidationError } from './errors.js';
+import { logError } from './logger.js';
 import { requireToolToken } from './middleware/auth.js';
 import { opsRouter } from './routes/ops.js';
 
 /** Package version, surfaced on /info. */
 const VERSION = process.env.npm_package_version ?? '0.1.0';
+
+/**
+ * Terminal error middleware. `express.json()` throws on a malformed or
+ * oversized body BEFORE any route runs, so without this those failures would
+ * escape as Express's default HTML 400/413 instead of the tool's stable
+ * `{ error, message }` contract that core's haToolClient passes through.
+ */
+const bodyParseErrorHandler: ErrorRequestHandler = (err, _req, res, next) => {
+  if (res.headersSent) {
+    next(err);
+    return;
+  }
+  const type = (err as { type?: string }).type;
+  if (err instanceof SyntaxError || type === 'entity.parse.failed') {
+    const e = new ValidationError('request body is not valid JSON');
+    res.status(e.httpStatus).json(e.toBody());
+    return;
+  }
+  if (type === 'entity.too.large') {
+    const e = new ValidationError('request body exceeds the size limit');
+    res.status(e.httpStatus).json(e.toBody());
+    return;
+  }
+  logError('unhandled middleware error:', err);
+  res.status(500).json({ error: 'internal_error', message: 'Unexpected tool failure.' });
+};
 
 /** Build the app. */
 export function createApp(): Express {
@@ -51,6 +79,8 @@ export function createApp(): Express {
   });
 
   app.use('/ops', requireToolToken, opsRouter());
+
+  app.use(bodyParseErrorHandler); // must be last — maps body-parse failures to the error contract
 
   return app;
 }

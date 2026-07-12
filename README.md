@@ -46,7 +46,8 @@ Stable typed codes (hadron-server's `haToolClient` passes them through):
 | `PORT` | `8080` | Listen port |
 | `HA_TOOL_TOKEN` | — | Shared bearer gating `/ops/*` + `/info`. **Required in production.** |
 | `HA_TOOL_REQUEST_TIMEOUT_MS` | `25000` | Per-request budget for one HA API call. Keep below core's haToolClient timeout. |
-| `HA_TOOL_ALLOW_PRIVATE_NETWORKS` | unset | SSRF posture. **Unset on the hosted platform** (the tool shares a Docker network with internal services). Setting `true` is a SUPPORTED posture for self-hosted single-tenant deployments where Hadron runs on the same LAN as Home Assistant. |
+| `HA_TOOL_ALLOW_PRIVATE_NETWORKS` | unset | SSRF posture. **Unset on the hosted platform** (the tool shares a Docker network with internal services). Setting `true` is a SUPPORTED posture for self-hosted single-tenant deployments where Hadron runs on the same LAN as Home Assistant. Also permits plain `http://` upstreams (LAN use); when unset, upstreams must be `https://`. |
+| `HA_TOOL_MAX_RESPONSE_BYTES` | `8388608` (8 MiB) | Hard cap on bytes read from an upstream HA response body. Over the cap → `ha_error`. |
 | `MAX_BODY_SIZE` | `1mb` | Express JSON body limit |
 
 ## Security posture
@@ -56,8 +57,17 @@ Stable typed codes (hadron-server's `haToolClient` passes them through):
   (byte-level IPv6 parsing — the core webFetch classifier). Known
   limitation: the check races DNS rebinding (resolve-then-connect);
   pinning the resolved address is a follow-up shared with core.
+- **https required for public upstreams**: with the private-networks flag
+  unset (the hosted posture), a plain `http://` upstream is refused — the
+  long-lived access token must never transit a public network in cleartext.
+  `http://` stays allowed for trusted self-hosted LANs (flag set).
+- **Response bounding**: upstream bodies are read under a byte cap
+  (`HA_TOOL_MAX_RESPONSE_BYTES`), so a huge `/api/states`, `/api/services`,
+  or template response can't exhaust memory.
 - **Redirects are not followed** (`redirect: 'manual'`) — the policy was
   checked against the registered destination only.
+- **Malformed-body failures** map to the `validation_error` contract rather
+  than Express's default HTML response.
 - Access tokens transit per request and are never logged or persisted.
 
 ## Development

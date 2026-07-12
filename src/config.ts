@@ -40,6 +40,11 @@ export const config = {
   requestTimeoutMs: Number(env('HA_TOOL_REQUEST_TIMEOUT_MS') ?? 25_000),
 
   maxBodySize: env('MAX_BODY_SIZE') ?? '1mb',
+
+  /** Hard cap on bytes read from an upstream HA response body. Bounds memory
+   *  even when a huge install — or a rebinding/hostile upstream — answers a
+   *  giant /api/states, /api/services, or template body. */
+  maxResponseBytes: Number(env('HA_TOOL_MAX_RESPONSE_BYTES') ?? 8 * 1024 * 1024),
 } as const;
 
 /**
