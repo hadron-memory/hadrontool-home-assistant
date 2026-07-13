@@ -76,7 +76,7 @@ describe('assertAllowedUpstream — end to end with the override off', () => {
 
   it('still allows a public IPv6 literal (over https)', async () => {
     process.env.HA_TOOL_ALLOW_PRIVATE_NETWORKS = 'false';
-    const url = await assertAllowedUpstream('https://[2606:4700:4700::1111]/mcp');
+    const { url } = await assertAllowedUpstream('https://[2606:4700:4700::1111]/mcp');
     expect(url.hostname).toBe('[2606:4700:4700::1111]');
   });
 });
@@ -92,15 +92,17 @@ describe('assertAllowedUpstream — https is required in the hosted posture', ()
     await expect(assertAllowedUpstream('http://8.8.8.8/api')).rejects.toBeInstanceOf(ValidationError);
   });
 
-  it('allows https to a public host', async () => {
+  it('allows https to a public host and pins the validated address', async () => {
     process.env.HA_TOOL_ALLOW_PRIVATE_NETWORKS = 'false';
-    const url = await assertAllowedUpstream('https://8.8.8.8/api');
+    const { url, pin } = await assertAllowedUpstream('https://8.8.8.8/api');
     expect(url.protocol).toBe('https:');
+    expect(pin).toEqual([{ address: '8.8.8.8', family: 4 }]);
   });
 
-  it('still allows plain http on a trusted LAN (private networks enabled)', async () => {
+  it('still allows plain http on a trusted LAN (private networks enabled), no pinning', async () => {
     process.env.HA_TOOL_ALLOW_PRIVATE_NETWORKS = 'true';
-    const url = await assertAllowedUpstream('http://homeassistant.local:8123');
+    const { url, pin } = await assertAllowedUpstream('http://homeassistant.local:8123');
     expect(url.protocol).toBe('http:');
+    expect(pin).toBeNull();
   });
 });

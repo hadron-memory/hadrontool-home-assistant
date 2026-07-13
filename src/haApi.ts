@@ -9,6 +9,9 @@
  * a house with thousands of entities must not inflate a response body
  * unbounded.
  */
+import type { LookupAddress } from 'node:dns';
+import type { LookupFunction } from 'node:net';
+import { Agent } from 'undici';
 import { config } from './config.js';
 import {
   HaApiError,
@@ -19,7 +22,7 @@ import {
   UpstreamUnreachableError,
   ValidationError,
 } from './errors.js';
-import { assertAllowedUpstream } from './ssrfGuard.js';
+import { assertAllowedUpstream, isPrivateAddress } from './ssrfGuard.js';
 
 /** The Home Assistant instance a request is aimed at (from core's registry). */
 export interface HaTarget {
@@ -80,6 +83,55 @@ export async function readBoundedText(res: Response, limit: number): Promise<str
 }
 
 /**
+ * Build an undici dispatcher that pins every connection to the addresses the
+ * SSRF guard already validated — the fix for the resolve-then-connect DNS
+ * rebinding window. Plain fetch re-resolves the hostname at connect time, so
+ * a hostile authoritative server can answer public during the guard's check
+ * and private at connect; supplying the checked addresses as the connect
+ * `lookup` means no second resolution happens and the socket can only land on
+ * an already-cleared address. The Host header and TLS SNI still derive from
+ * the URL hostname, so virtual hosting and certificate validation are intact.
+ */
+/**
+ * The connect-time `lookup` the pin installs: it never re-resolves, it just
+ * hands back the addresses the guard already cleared. Re-checks them as a
+ * last line of defense so a private address can never reach the socket.
+ */
+export function pinnedLookup(addresses: LookupAddress[]) {
+  return (
+    _hostname: string,
+    options: { all?: boolean; family?: number },
+    callback: (err: Error | null, address?: LookupAddress[] | string, family?: number) => void,
+  ): void => {
+    if (addresses.length === 0) {
+      callback(new Error('no pinned addresses available'));
+      return;
+    }
+    // Defense in depth: these came straight from the guard, but never hand the
+    // connector a private address even if that invariant ever regressed.
+    if (addresses.some((a) => isPrivateAddress(a.address))) {
+      callback(new Error('pinned address failed re-validation'));
+      return;
+    }
+    // Honor an explicitly requested family (4/6); 0 or unset means any. In
+    // practice undici's connector calls this with { all: true } and no family,
+    // so the array branch is the live path — the single-address form is a
+    // fallback for other callers.
+    const wanted = options?.family ? addresses.filter((a) => a.family === options.family) : addresses;
+    if (wanted.length === 0) {
+      callback(new Error(`no pinned address for family ${options.family}`));
+      return;
+    }
+    if (options?.all) callback(null, wanted);
+    else callback(null, wanted[0].address, wanted[0].family);
+  };
+}
+
+function pinnedDispatcher(addresses: LookupAddress[]): Agent {
+  return new Agent({ connect: { lookup: pinnedLookup(addresses) as unknown as LookupFunction } });
+}
+
+/**
  * Perform one authenticated request against the instance's REST API.
  * `redirect: 'manual'` — the SSRF policy was checked against THIS
  * destination only; following a 3xx could tunnel to an internal address
@@ -93,62 +145,72 @@ async function haFetch(
   body?: unknown,
   opts: { textResponse?: boolean } = {},
 ): Promise<unknown> {
-  const base = await assertAllowedUpstream(target.baseUrl);
+  const { url: base, pin } = await assertAllowedUpstream(target.baseUrl);
   const url = `${base.origin}${base.pathname.replace(/\/+$/, '')}${path}`;
+  const dispatcher = pin ? pinnedDispatcher(pin) : undefined;
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), config.requestTimeoutMs);
-  let res: Response;
   try {
-    res = await fetch(url, {
-      method,
-      redirect: 'manual',
-      headers: {
-        authorization: `Bearer ${target.accessToken}`,
-        ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
-      },
-      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-      signal: controller.signal,
-    });
-  } catch (err) {
-    if (controller.signal.aborted) throw new UpstreamTimeoutError();
-    throw new UpstreamUnreachableError(String((err as Error)?.message ?? err));
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), config.requestTimeoutMs);
+    let res: Response;
+    try {
+      res = await fetch(url, {
+        method,
+        redirect: 'manual',
+        headers: {
+          authorization: `Bearer ${target.accessToken}`,
+          ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+        },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+        signal: controller.signal,
+        ...(dispatcher ? { dispatcher } : {}),
+      });
+    } catch (err) {
+      if (controller.signal.aborted) throw new UpstreamTimeoutError();
+      throw new UpstreamUnreachableError(String((err as Error)?.message ?? err));
+    } finally {
+      clearTimeout(timer);
+    }
+
+    if (res.status >= 300 && res.status < 400) {
+      await res.body?.cancel().catch(() => {});
+      throw new HaApiError(res.status, 'redirects are not followed');
+    }
+    if (res.status === 401 || res.status === 403) {
+      await res.body?.cancel().catch(() => {});
+      throw new HaAuthFailedError();
+    }
+    if (res.status === 404) {
+      await res.body?.cancel().catch(() => {});
+      throw new HaNotFoundError(path);
+    }
+    // Error bodies carry HA's own message (e.g. a template syntax error) —
+    // author-facing signal, bounded and passed through.
+    let text: string;
+    try {
+      text = await readBoundedText(res, config.maxResponseBytes);
+    } catch (err) {
+      if (err instanceof HaConduitError) throw err; // over the byte cap → ha_error
+      // A mid-body read failure (dropped connection, stream error) must NOT
+      // degrade to an empty body — that would surface as e.g. zero states and
+      // read as "everything is off". Fail loud as a transport error.
+      throw new UpstreamUnreachableError(err instanceof Error ? err.message : String(err));
+    }
+    if (!res.ok) {
+      throw new HaApiError(res.status, text.slice(0, 500));
+    }
+    if (opts.textResponse) return text;
+    try {
+      return text === '' ? null : JSON.parse(text);
+    } catch {
+      throw new HaApiError(res.status, 'non-JSON response body');
+    }
   } finally {
-    clearTimeout(timer);
-  }
-
-  if (res.status >= 300 && res.status < 400) {
-    await res.body?.cancel().catch(() => {});
-    throw new HaApiError(res.status, 'redirects are not followed');
-  }
-  if (res.status === 401 || res.status === 403) {
-    await res.body?.cancel().catch(() => {});
-    throw new HaAuthFailedError();
-  }
-  if (res.status === 404) {
-    await res.body?.cancel().catch(() => {});
-    throw new HaNotFoundError(path);
-  }
-  // Error bodies carry HA's own message (e.g. a template syntax error) —
-  // author-facing signal, bounded and passed through.
-  let text: string;
-  try {
-    text = await readBoundedText(res, config.maxResponseBytes);
-  } catch (err) {
-    if (err instanceof HaConduitError) throw err; // over the byte cap → ha_error
-    // A mid-body read failure (dropped connection, stream error) must NOT
-    // degrade to an empty body — that would surface as e.g. zero states and
-    // read as "everything is off". Fail loud as a transport error.
-    throw new UpstreamUnreachableError(err instanceof Error ? err.message : String(err));
-  }
-  if (!res.ok) {
-    throw new HaApiError(res.status, text.slice(0, 500));
-  }
-  if (opts.textResponse) return text;
-  try {
-    return text === '' ? null : JSON.parse(text);
-  } catch {
-    throw new HaApiError(res.status, 'non-JSON response body');
+    // Per-request agent — close it once the body is consumed so sockets don't
+    // leak (the tool is stateless: one request per call, no pooling benefit).
+    // Fire-and-forget: the body is already read, so the TCP teardown must not
+    // be added to the request's latency.
+    if (dispatcher) dispatcher.close().catch(() => {});
   }
 }
 
