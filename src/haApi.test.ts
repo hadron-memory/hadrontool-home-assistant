@@ -5,7 +5,8 @@
  * size as it streams.
  */
 import { describe, expect, it } from 'vitest';
-import { readBoundedText } from './haApi.js';
+import type { LookupAddress } from 'node:dns';
+import { pinnedLookup, readBoundedText } from './haApi.js';
 import { HaApiError } from './errors.js';
 
 describe('readBoundedText — upstream response bounding', () => {
@@ -31,5 +32,32 @@ describe('readBoundedText — upstream response bounding', () => {
     });
     const res = new Response(stream);
     await expect(readBoundedText(res, 100)).rejects.toBeInstanceOf(HaApiError);
+  });
+});
+
+describe('pinnedLookup — DNS-rebinding pin', () => {
+  const call = (addrs: LookupAddress[], options: { all?: boolean }): Promise<{ address: unknown; family?: number }> =>
+    new Promise((resolve, reject) => {
+      pinnedLookup(addrs)('rebind.example', options, (err, address, family) =>
+        err ? reject(err) : resolve({ address, family }),
+      );
+    });
+
+  it('hands back the whole validated set for an all=true query (no re-resolution)', async () => {
+    const addrs: LookupAddress[] = [
+      { address: '93.184.216.34', family: 4 },
+      { address: '2606:4700:4700::1111', family: 6 },
+    ];
+    const res = await call(addrs, { all: true });
+    expect(res.address).toEqual(addrs);
+  });
+
+  it('hands back the first address+family for a single query', async () => {
+    const res = await call([{ address: '93.184.216.34', family: 4 }], { all: false });
+    expect(res).toEqual({ address: '93.184.216.34', family: 4 });
+  });
+
+  it('refuses to return a private address even if one slips into the pin set', async () => {
+    await expect(call([{ address: '127.0.0.1', family: 4 }], { all: false })).rejects.toThrow(/re-validation/);
   });
 });

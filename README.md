@@ -54,9 +54,12 @@ Stable typed codes (hadron-server's `haToolClient` passes them through):
 
 - **SSRF guard**: upstream hosts resolving to private/loopback/link-local
   addresses are refused unless `HA_TOOL_ALLOW_PRIVATE_NETWORKS=true`
-  (byte-level IPv6 parsing — the core webFetch classifier). Known
-  limitation: the check races DNS rebinding (resolve-then-connect);
-  pinning the resolved address is a follow-up shared with core.
+  (byte-level IPv6 parsing — the core webFetch classifier).
+- **DNS-rebinding pin**: the addresses cleared by the guard are pinned
+  through a per-request undici dispatcher (custom connect `lookup`), so the
+  socket can only land on an address that was validated — closing the
+  resolve-then-connect TOCTOU window. The Host header and TLS SNI still use
+  the original hostname, so certificate validation is unaffected.
 - **https required for public upstreams**: with the private-networks flag
   unset (the hosted posture), a plain `http://` upstream is refused — the
   long-lived access token must never transit a public network in cleartext.

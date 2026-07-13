@@ -7,11 +7,14 @@
  *
  * Approach: resolve the hostname and refuse when ANY resolved address is
  * private/loopback/link-local/reserved, unless HA_TOOL_ALLOW_PRIVATE_NETWORKS
- * is set (dev + tests). Known limitation, documented in the README: the
- * check races DNS rebinding (resolve-then-connect); pinning the resolved
- * address through the SDK's fetch is a follow-up.
+ * is set (dev + tests). The resolved addresses are returned so the caller can
+ * PIN the connection to them — fetch would otherwise re-resolve at connect
+ * time and a hostile authoritative server could answer public here and
+ * private at connect (the classic DNS-rebinding TOCTOU). See
+ * `pinnedDispatcher` in haApi.ts.
  */
 import { lookup } from 'node:dns/promises';
+import type { LookupAddress } from 'node:dns';
 import { isIP } from 'node:net';
 import { allowPrivateNetworks } from './config.js';
 import { PrivateNetworkBlockedError, UpstreamUnreachableError, ValidationError } from './errors.js';
@@ -120,11 +123,23 @@ export function isPrivateAddress(addr: string): boolean {
   return true; // not an IP at all → refuse
 }
 
+/** A validated upstream: the URL, plus the addresses to pin the connection to. */
+export interface AllowedUpstream {
+  url: URL;
+  /**
+   * The validated resolved addresses to pin the TCP connection to, so a
+   * rebinding second resolution can't swap in a private IP. `null` when
+   * private networks are permitted — no pinning applies and the connector
+   * resolves normally (trusted self-hosted LAN).
+   */
+  pin: LookupAddress[] | null;
+}
+
 /**
  * Validate an upstream Home Assistant URL and enforce the private-network policy.
  * Throws ValidationError / PrivateNetworkBlockedError / UpstreamUnreachableError.
  */
-export async function assertAllowedUpstream(raw: string): Promise<URL> {
+export async function assertAllowedUpstream(raw: string): Promise<AllowedUpstream> {
   let url: URL;
   try {
     url = new URL(raw);
@@ -137,21 +152,21 @@ export async function assertAllowedUpstream(raw: string): Promise<URL> {
   if (url.username || url.password) {
     throw new ValidationError('baseUrl must not embed credentials — use accessToken');
   }
-  if (allowPrivateNetworks()) return url;
+  if (allowPrivateNetworks()) return { url, pin: null };
 
   const host = url.hostname.replace(/^\[|\]$/g, ''); // strip IPv6 brackets
-  let addresses: string[];
-  if (isIP(host)) {
-    addresses = [host];
+  let addresses: LookupAddress[];
+  const literalFamily = isIP(host);
+  if (literalFamily) {
+    addresses = [{ address: host, family: literalFamily }];
   } else {
     try {
-      const results = await lookup(host, { all: true, verbatim: true });
-      addresses = results.map((r) => r.address);
+      addresses = await lookup(host, { all: true, verbatim: true });
     } catch (err) {
       throw new UpstreamUnreachableError(`DNS lookup failed for ${host}: ${String((err as Error)?.message ?? err)}`);
     }
   }
-  if (addresses.length === 0 || addresses.some(isPrivateAddress)) {
+  if (addresses.length === 0 || addresses.some((a) => isPrivateAddress(a.address))) {
     throw new PrivateNetworkBlockedError(url.hostname);
   }
 
@@ -162,5 +177,7 @@ export async function assertAllowedUpstream(raw: string): Promise<URL> {
   if (url.protocol !== 'https:') {
     throw new ValidationError('url must use https (http requires HA_TOOL_ALLOW_PRIVATE_NETWORKS=true for LAN use)');
   }
-  return url;
+  // Pin exactly the addresses we validated: the socket must land on one of
+  // these, closing the resolve-then-connect rebinding window.
+  return { url, pin: addresses };
 }
