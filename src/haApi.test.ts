@@ -36,7 +36,10 @@ describe('readBoundedText — upstream response bounding', () => {
 });
 
 describe('pinnedLookup — DNS-rebinding pin', () => {
-  const call = (addrs: LookupAddress[], options: { all?: boolean }): Promise<{ address: unknown; family?: number }> =>
+  const call = (
+    addrs: LookupAddress[],
+    options: { all?: boolean; family?: number },
+  ): Promise<{ address: unknown; family?: number }> =>
     new Promise((resolve, reject) => {
       pinnedLookup(addrs)('rebind.example', options, (err, address, family) =>
         err ? reject(err) : resolve({ address, family }),
@@ -59,5 +62,24 @@ describe('pinnedLookup — DNS-rebinding pin', () => {
 
   it('refuses to return a private address even if one slips into the pin set', async () => {
     await expect(call([{ address: '127.0.0.1', family: 4 }], { all: false })).rejects.toThrow(/re-validation/);
+  });
+
+  it('errors on an empty pin set instead of indexing undefined', async () => {
+    await expect(call([], { all: true })).rejects.toThrow(/no pinned addresses/);
+  });
+
+  it('honors an explicitly requested family for a single query', async () => {
+    const addrs: LookupAddress[] = [
+      { address: '93.184.216.34', family: 4 },
+      { address: '2606:4700:4700::1111', family: 6 },
+    ];
+    const res = await call(addrs, { all: false, family: 6 });
+    expect(res).toEqual({ address: '2606:4700:4700::1111', family: 6 });
+  });
+
+  it('errors when no pinned address matches the requested family', async () => {
+    await expect(call([{ address: '93.184.216.34', family: 4 }], { all: false, family: 6 })).rejects.toThrow(
+      /family 6/,
+    );
   });
 });

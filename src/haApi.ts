@@ -10,6 +10,7 @@
  * unbounded.
  */
 import type { LookupAddress } from 'node:dns';
+import type { LookupFunction } from 'node:net';
 import { Agent } from 'undici';
 import { config } from './config.js';
 import {
@@ -99,20 +100,35 @@ export async function readBoundedText(res: Response, limit: number): Promise<str
 export function pinnedLookup(addresses: LookupAddress[]) {
   return (
     _hostname: string,
-    options: { all?: boolean },
+    options: { all?: boolean; family?: number },
     callback: (err: Error | null, address?: LookupAddress[] | string, family?: number) => void,
   ): void => {
+    if (addresses.length === 0) {
+      callback(new Error('no pinned addresses available'));
+      return;
+    }
+    // Defense in depth: these came straight from the guard, but never hand the
+    // connector a private address even if that invariant ever regressed.
     if (addresses.some((a) => isPrivateAddress(a.address))) {
       callback(new Error('pinned address failed re-validation'));
       return;
     }
-    if (options?.all) callback(null, addresses);
-    else callback(null, addresses[0].address, addresses[0].family);
+    // Honor an explicitly requested family (4/6); 0 or unset means any. In
+    // practice undici's connector calls this with { all: true } and no family,
+    // so the array branch is the live path — the single-address form is a
+    // fallback for other callers.
+    const wanted = options?.family ? addresses.filter((a) => a.family === options.family) : addresses;
+    if (wanted.length === 0) {
+      callback(new Error(`no pinned address for family ${options.family}`));
+      return;
+    }
+    if (options?.all) callback(null, wanted);
+    else callback(null, wanted[0].address, wanted[0].family);
   };
 }
 
 function pinnedDispatcher(addresses: LookupAddress[]): Agent {
-  return new Agent({ connect: { lookup: pinnedLookup(addresses) as never } });
+  return new Agent({ connect: { lookup: pinnedLookup(addresses) as unknown as LookupFunction } });
 }
 
 /**
@@ -192,7 +208,9 @@ async function haFetch(
   } finally {
     // Per-request agent — close it once the body is consumed so sockets don't
     // leak (the tool is stateless: one request per call, no pooling benefit).
-    if (dispatcher) await dispatcher.close().catch(() => {});
+    // Fire-and-forget: the body is already read, so the TCP teardown must not
+    // be added to the request's latency.
+    if (dispatcher) dispatcher.close().catch(() => {});
   }
 }
 
