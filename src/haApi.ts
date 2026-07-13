@@ -136,7 +136,10 @@ async function haFetch(
     text = await readBoundedText(res, config.maxResponseBytes);
   } catch (err) {
     if (err instanceof HaConduitError) throw err; // over the byte cap → ha_error
-    text = ''; // a mid-body read failure degrades to the empty-body handling below
+    // A mid-body read failure (dropped connection, stream error) must NOT
+    // degrade to an empty body — that would surface as e.g. zero states and
+    // read as "everything is off". Fail loud as a transport error.
+    throw new UpstreamUnreachableError(err instanceof Error ? err.message : String(err));
   }
   if (!res.ok) {
     throw new HaApiError(res.status, text.slice(0, 500));
