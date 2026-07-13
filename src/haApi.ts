@@ -13,6 +13,7 @@ import { config } from './config.js';
 import {
   HaApiError,
   HaAuthFailedError,
+  HaConduitError,
   HaNotFoundError,
   UpstreamTimeoutError,
   UpstreamUnreachableError,
@@ -43,6 +44,39 @@ interface HaState {
   attributes: Record<string, unknown>;
   last_changed?: string;
   last_updated?: string;
+}
+
+/**
+ * Read a response body as text without ever buffering more than `limit`
+ * bytes — the defense this module's header promises: a huge /api/states,
+ * /api/services, or template body must not exhaust memory. Enforces
+ * Content-Length up front when the upstream declares it, then bounds the
+ * actual stream and cancels the moment the cap is crossed. Overflow surfaces
+ * as ha_error (a bounded-upstream signal, not a transport failure).
+ */
+export async function readBoundedText(res: Response, limit: number): Promise<string> {
+  const declared = Number(res.headers.get('content-length') ?? '');
+  if (Number.isFinite(declared) && declared > limit) {
+    await res.body?.cancel().catch(() => {});
+    throw new HaApiError(res.status, `upstream response exceeds ${limit}-byte limit`);
+  }
+  if (!res.body) return res.text();
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let total = 0;
+  let out = '';
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > limit) {
+      await reader.cancel().catch(() => {});
+      throw new HaApiError(res.status, `upstream response exceeds ${limit}-byte limit`);
+    }
+    out += decoder.decode(value, { stream: true });
+  }
+  out += decoder.decode();
+  return out;
 }
 
 /**
@@ -97,7 +131,16 @@ async function haFetch(
   }
   // Error bodies carry HA's own message (e.g. a template syntax error) —
   // author-facing signal, bounded and passed through.
-  const text = await res.text().catch(() => '');
+  let text: string;
+  try {
+    text = await readBoundedText(res, config.maxResponseBytes);
+  } catch (err) {
+    if (err instanceof HaConduitError) throw err; // over the byte cap → ha_error
+    // A mid-body read failure (dropped connection, stream error) must NOT
+    // degrade to an empty body — that would surface as e.g. zero states and
+    // read as "everything is off". Fail loud as a transport error.
+    throw new UpstreamUnreachableError(err instanceof Error ? err.message : String(err));
+  }
   if (!res.ok) {
     throw new HaApiError(res.status, text.slice(0, 500));
   }

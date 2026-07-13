@@ -7,7 +7,7 @@
  */
 import { afterEach, describe, expect, it } from 'vitest';
 import { assertAllowedUpstream, isPrivateAddress } from './ssrfGuard.js';
-import { PrivateNetworkBlockedError } from './errors.js';
+import { PrivateNetworkBlockedError, ValidationError } from './errors.js';
 
 describe('isPrivateAddress — refused (private/loopback/link-local/embedded-v4)', () => {
   const blocked = [
@@ -74,9 +74,33 @@ describe('assertAllowedUpstream — end to end with the override off', () => {
     await expect(assertAllowedUpstream('http://[::1]/mcp')).rejects.toBeInstanceOf(PrivateNetworkBlockedError);
   });
 
-  it('still allows a public IPv6 literal', async () => {
+  it('still allows a public IPv6 literal (over https)', async () => {
     process.env.HA_TOOL_ALLOW_PRIVATE_NETWORKS = 'false';
-    const url = await assertAllowedUpstream('http://[2606:4700:4700::1111]/mcp');
+    const url = await assertAllowedUpstream('https://[2606:4700:4700::1111]/mcp');
     expect(url.hostname).toBe('[2606:4700:4700::1111]');
+  });
+});
+
+describe('assertAllowedUpstream — https is required in the hosted posture', () => {
+  const prev = process.env.HA_TOOL_ALLOW_PRIVATE_NETWORKS;
+  afterEach(() => {
+    process.env.HA_TOOL_ALLOW_PRIVATE_NETWORKS = prev;
+  });
+
+  it('refuses cleartext http to a public host (the token would leak)', async () => {
+    process.env.HA_TOOL_ALLOW_PRIVATE_NETWORKS = 'false';
+    await expect(assertAllowedUpstream('http://8.8.8.8/api')).rejects.toBeInstanceOf(ValidationError);
+  });
+
+  it('allows https to a public host', async () => {
+    process.env.HA_TOOL_ALLOW_PRIVATE_NETWORKS = 'false';
+    const url = await assertAllowedUpstream('https://8.8.8.8/api');
+    expect(url.protocol).toBe('https:');
+  });
+
+  it('still allows plain http on a trusted LAN (private networks enabled)', async () => {
+    process.env.HA_TOOL_ALLOW_PRIVATE_NETWORKS = 'true';
+    const url = await assertAllowedUpstream('http://homeassistant.local:8123');
+    expect(url.protocol).toBe('http:');
   });
 });

@@ -28,6 +28,25 @@ function required(name: string): string | undefined {
   return v;
 }
 
+/**
+ * Read a positive-integer env var. An invalid value (non-numeric like `8mb`,
+ * `Infinity`, zero, or negative) is a misconfiguration that would silently
+ * weaken a bound — fail LOUD at boot in production, fall back to the default
+ * in development.
+ */
+function positiveIntEnv(name: string, fallback: number): number {
+  const raw = env(name);
+  if (raw === undefined) return fallback;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n <= 0) {
+    if (isProduction) {
+      throw new Error(`${name} must be a positive integer — refusing to start (got "${raw}")`);
+    }
+    return fallback;
+  }
+  return n;
+}
+
 export const config = {
   port: Number(env('PORT') ?? 8080),
 
@@ -40,6 +59,12 @@ export const config = {
   requestTimeoutMs: Number(env('HA_TOOL_REQUEST_TIMEOUT_MS') ?? 25_000),
 
   maxBodySize: env('MAX_BODY_SIZE') ?? '1mb',
+
+  /** Hard cap on bytes read from an upstream HA response body. Bounds memory
+   *  even when a huge install — or a rebinding/hostile upstream — answers a
+   *  giant /api/states, /api/services, or template body. Validated so a
+   *  mis-set value can't silently disable the cap. */
+  maxResponseBytes: positiveIntEnv('HA_TOOL_MAX_RESPONSE_BYTES', 8 * 1024 * 1024),
 } as const;
 
 /**

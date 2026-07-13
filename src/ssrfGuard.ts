@@ -154,5 +154,13 @@ export async function assertAllowedUpstream(raw: string): Promise<URL> {
   if (addresses.length === 0 || addresses.some(isPrivateAddress)) {
     throw new PrivateNetworkBlockedError(url.hostname);
   }
+
+  // Public destination: the access token is a long-lived HA credential, so
+  // refuse to put it on the wire in cleartext. Plain http is only permitted
+  // for trusted self-hosted LANs (which set the private-networks flag and
+  // short-circuit above).
+  if (url.protocol !== 'https:') {
+    throw new ValidationError('url must use https (http requires HA_TOOL_ALLOW_PRIVATE_NETWORKS=true for LAN use)');
+  }
   return url;
 }

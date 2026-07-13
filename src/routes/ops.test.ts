@@ -194,4 +194,14 @@ describe('input shape', () => {
     expect(res.status).toBe(400);
     expect(res.body.error).toBe('validation_error');
   });
+
+  it('maps a malformed JSON body to the validation_error contract', async () => {
+    const res = await request(app)
+      .post('/ops/get-state')
+      .set(AUTH)
+      .set('content-type', 'application/json')
+      .send('{ not valid json');
+    expect(res.status).toBe(400);
+    expect(res.body.error).toBe('validation_error');
+  });
 });
